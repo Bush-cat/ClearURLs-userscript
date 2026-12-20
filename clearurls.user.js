@@ -1201,6 +1201,20 @@
         return 'updated';
     }
 
+    async function updateRulesAndSaveStatus(force = false) {
+        try {
+            const status = await updateRules(force);
+            if (status !== 'skipped') {
+                GM_setValue('lastUpdateSuccess', Date.now());
+                GM_setValue('lastUpdateError', '');
+            }
+            return status;
+        } catch (error) {
+            GM_setValue('lastUpdateError', error.message);
+            throw error;
+        }
+    }
+
     // ##################################################################
     // # Page integration                                               #
     // ##################################################################
@@ -1534,6 +1548,17 @@
             });
         }
 
+        GM_registerMenuCommand('ℹ️ Status', () => {
+            const lastSuccess = GM_getValue('lastUpdateSuccess', 0);
+            const lastError = GM_getValue('lastUpdateError', '');
+            alert('ClearURLs\n\n' +
+                'Enabled: ' + (storage.globalStatus ? 'yes' : 'no') + '\n' +
+                'Rule providers loaded: ' + providers.length + '\n' +
+                'Last successful rules update: ' + (lastSuccess ? new Date(lastSuccess).toLocaleString() : 'never') + '\n' +
+                (lastError ? 'Last update failed: ' + lastError + '\n' : '') +
+                'Current address: ' + location.href);
+        });
+
         GM_registerMenuCommand('🧹 Clean a URL…', () => {
             const input = prompt('URL to clean:');
             if (!input) return;
@@ -1543,7 +1568,7 @@
         });
 
         GM_registerMenuCommand('🔄 Update rules now', () => {
-            updateRules(true).then(status => {
+            updateRulesAndSaveStatus(true).then(status => {
                 alert(status === 'updated' ? 'ClearURLs rules were updated.'
                     : status === 'current' ? 'ClearURLs rules are already up to date.'
                         : 'Rules can only be updated from an https page.');
@@ -1561,12 +1586,13 @@
         const data = loadRules();
         if (data) {
             createProviders(data);
+            if (isTopFrame) console.info('[ClearURLs] userscript active with ' + providers.length + ' rule providers');
         } else {
             console.error('[ClearURLs] No rules available, trying to download them.');
         }
 
         if (isTopFrame) {
-            updateRules(!data).catch(error => {
+            updateRulesAndSaveStatus(!data).catch(error => {
                 console.error('[ClearURLs]: Could not update the rules due to the following error: ', error);
             });
         }
