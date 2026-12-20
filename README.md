@@ -32,7 +32,8 @@ The number may be different.
 
 - Cleans the page address when a page opens and when the site changes it.
 - Cleans links when you hover, click or right-click them, so you copy, open and bookmark clean links.
-- Cleans background requests made by the page (fetch / XHR).
+- Cleans navigations started by the page, for example redirects by script or form submits.
+- Cleans requests made by page scripts: fetch, XHR, and images, scripts, frames and styles they add.
 - Skips redirect pages, for example Google's `/url?q=...`.
 - Blocks known tracking domains (you can turn this off).
 - Blocks link tracking pings.
@@ -45,9 +46,10 @@ The script uses the official ClearURLs rules. It checks for new rules once a day
 
 ## Limits compared to the extension
 
-A userscript cannot control the browser's network the way an extension can.
-So images, scripts and other files loaded by a page are not cleaned.
-If you paste a tracking link into the address bar, the first request still contains the tracking parts. The address is cleaned right after.
+A userscript cannot control the browser's network the way an extension can. It only runs after a page starts loading. So:
+
+- If you paste or type a tracking link into the address bar, or open one from another app, the first request still contains the tracking parts. The address is cleaned right after.
+- Images, scripts and other files written in the page's HTML are not cleaned. Only the ones that page scripts add later are cleaned.
 
 Not included: statistics, badge counter, log and ETag filtering.
 

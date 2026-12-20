@@ -648,18 +648,6 @@
     // # Helpers (core_js/tools.js)                                     #
     // ##################################################################
 
-    const regExpCache = new Map();
-
-    function cachedRegExp(pattern, flags) {
-        const key = flags + '\u0000' + pattern;
-        let expression = regExpCache.get(key);
-        if (expression === undefined) {
-            expression = new RegExp(pattern, flags);
-            regExpCache.set(key, expression);
-        }
-        return expression;
-    }
-
     function ipv4ToNumber(host) {
         const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
         if (!match) return null;
@@ -756,9 +744,9 @@
         let domain = "";
         let fragments = "";
         let fields = "";
-        let rules = provider.getRules();
+        let rules = provider.getRulePatterns();
         let changes = false;
-        let rawRules = provider.getRawRules();
+        let rawRules = provider.getRawRulePatterns();
         let urlObject = new URL(url);
 
         if (storage.localHostsSkipping && checkLocalURL(urlObject)) {
@@ -793,7 +781,7 @@
         */
         rawRules.forEach(function (rawRule) {
             let beforeReplace = url;
-            url = url.replace(cachedRegExp(rawRule, "gi"), "");
+            url = url.replace(rawRule, "");
 
             if (beforeReplace !== url) {
                 changes = true;
@@ -816,8 +804,7 @@
          * Only test for matches, if there are fields or fragments that can be cleaned.
          */
         if (originalFieldNames.length > 0 || fragments.size > 0) {
-            rules.forEach(rule => {
-                const fieldPattern = cachedRegExp("^" + rule + "$", "i");
+            rules.forEach(fieldPattern => {
 
                 const beforeFieldCount = remainingFieldNames.size;
                 if (beforeFieldCount) {
@@ -963,6 +950,26 @@
             return Object.keys(enabled_rawRules);
         };
 
+        let rulePatterns = null;
+        let rulePatternsReferral = null;
+        let rawRulePatterns = null;
+        let exceptionPatterns = null;
+
+        this.getRulePatterns = function () {
+            if (rulePatternsReferral !== storage.referralMarketing) {
+                rulePatterns = this.getRules().map(rule => new RegExp("^" + rule + "$", "i"));
+                rulePatternsReferral = storage.referralMarketing;
+            }
+            return rulePatterns;
+        };
+
+        this.getRawRulePatterns = function () {
+            if (rawRulePatterns === null) {
+                rawRulePatterns = this.getRawRules().map(rule => new RegExp(rule, "gi"));
+            }
+            return rawRulePatterns;
+        };
+
         this.addReferralMarketing = function (rule) {
             enabled_referralMarketing[rule] = true;
         };
@@ -986,11 +993,11 @@
             //Add the site blocked alert to every exception
             if (url === siteBlockedAlert) return true;
 
-            for (const exception of Object.keys(enabled_exceptions)) {
-                if (cachedRegExp(exception, "i").test(url)) return true;
+            if (exceptionPatterns === null) {
+                exceptionPatterns = Object.keys(enabled_exceptions).map(exception => new RegExp(exception, "i"));
             }
 
-            return false;
+            return exceptionPatterns.some(exception => exception.test(url));
         };
 
         this.setRedirections = function (legacyRules, explicitRules) {
@@ -1457,6 +1464,170 @@
                 return originalOpen.apply(this, args);
             };
         }
+
+        installElementCleaning();
+    }
+
+    const URL_PROPERTIES = [
+        ['HTMLImageElement', 'src'],
+        ['HTMLScriptElement', 'src'],
+        ['HTMLIFrameElement', 'src', true],
+        ['HTMLFrameElement', 'src', true],
+        ['HTMLLinkElement', 'href'],
+        ['HTMLSourceElement', 'src'],
+        ['HTMLMediaElement', 'src'],
+        ['HTMLEmbedElement', 'src'],
+        ['HTMLObjectElement', 'data'],
+    ];
+
+    const elementResults = new Map();
+
+    function cleanElementURL(value, isFrame) {
+        try {
+            const url = new URL(String(value), document.baseURI).href;
+            if (!isHttpURL(url)) return value;
+
+            let result = elementResults.get(url);
+            if (result === undefined) {
+                result = resolveRequest(url);
+                if (elementResults.size > 2000) elementResults.clear();
+                elementResults.set(url, result);
+            }
+            if (result.block) return isFrame ? 'about:blank' : 'data:,';
+            return result.url !== url ? result.url : value;
+        } catch (error) {
+            return value;
+        }
+    }
+
+    /**
+     * Replacement for the webRequest cleaning of images, scripts, frames and other
+     * files that page scripts add.
+     */
+    function installElementCleaning() {
+        const hooked = [];
+
+        for (const [name, property, isFrame] of URL_PROPERTIES) {
+            const constructor = pageWindow[name];
+            if (!constructor) continue;
+
+            const descriptor = Object.getOwnPropertyDescriptor(constructor.prototype, property);
+            if (!descriptor || !descriptor.set || !descriptor.configurable) continue;
+
+            Object.defineProperty(constructor.prototype, property, Object.assign({}, descriptor, {
+                set(value) {
+                    descriptor.set.call(this, cleanElementURL(value, isFrame));
+                }
+            }));
+            hooked.push([constructor, property, isFrame]);
+        }
+
+        const elementPrototype = pageWindow.Element.prototype;
+        const originalSetAttribute = elementPrototype.setAttribute;
+        elementPrototype.setAttribute = function (name, value) {
+            const attribute = String(name).toLowerCase();
+
+            for (const [constructor, property, isFrame] of hooked) {
+                if (attribute === property && this instanceof constructor) {
+                    value = cleanElementURL(value, isFrame);
+                    break;
+                }
+            }
+
+            return originalSetAttribute.call(this, name, value);
+        };
+
+        const selector = hooked.map(([constructor, property]) => {
+            const tag = {HTMLImageElement: 'img', HTMLScriptElement: 'script', HTMLIFrameElement: 'iframe',
+                HTMLFrameElement: 'frame', HTMLLinkElement: 'link', HTMLSourceElement: 'source',
+                HTMLMediaElement: 'video,audio', HTMLEmbedElement: 'embed', HTMLObjectElement: 'object'}[constructor.name];
+            return tag ? tag.split(',').map(t => t + '[' + property + ']').join(',') : '';
+        }).filter(Boolean).join(',');
+
+        const cleanNode = node => {
+            for (const [constructor, property, isFrame] of hooked) {
+                if (!(node instanceof constructor)) continue;
+                const value = node.getAttribute(property);
+                if (value === null) return false;
+                const cleaned = cleanElementURL(value, isFrame);
+                if (cleaned === value) return false;
+                originalSetAttribute.call(node, property, cleaned);
+                return true;
+            }
+            return false;
+        };
+
+        // Images start loading while HTML is parsed, so clean URLs inside HTML strings first.
+        const cleanHTML = html => {
+            if (typeof html !== 'string' || !/(?:src|href|data)\s*=/i.test(html)) return html;
+            // A template would drop these tags and change the page structure.
+            if (/<(?:html|head|body)[\s>]/i.test(html)) return html;
+
+            const template = document.createElement('template');
+            originalInnerHTML.set.call(template, html);
+            let changed = false;
+            template.content.querySelectorAll(selector).forEach(node => {
+                if (cleanNode(node)) changed = true;
+            });
+            return changed ? originalInnerHTML.get.call(template) : html;
+        };
+
+        const originalInnerHTML = Object.getOwnPropertyDescriptor(pageWindow.Element.prototype, 'innerHTML');
+        for (const property of ['innerHTML', 'outerHTML']) {
+            const descriptor = Object.getOwnPropertyDescriptor(elementPrototype, property);
+            if (!descriptor || !descriptor.set || !descriptor.configurable) continue;
+            Object.defineProperty(elementPrototype, property, Object.assign({}, descriptor, {
+                set(value) {
+                    descriptor.set.call(this, cleanHTML(value));
+                }
+            }));
+        }
+
+        const originalInsertAdjacentHTML = elementPrototype.insertAdjacentHTML;
+        elementPrototype.insertAdjacentHTML = function (position, html) {
+            return originalInsertAdjacentHTML.call(this, position, cleanHTML(html));
+        };
+
+        const rangePrototype = pageWindow.Range && pageWindow.Range.prototype;
+        if (rangePrototype && rangePrototype.createContextualFragment) {
+            const originalCreateContextualFragment = rangePrototype.createContextualFragment;
+            rangePrototype.createContextualFragment = function (html) {
+                return originalCreateContextualFragment.call(this, cleanHTML(html));
+            };
+        }
+
+        const documentPrototype = pageWindow.Document.prototype;
+        for (const name of ['write', 'writeln']) {
+            const original = documentPrototype[name];
+            documentPrototype[name] = function () {
+                return original.apply(this, Array.prototype.map.call(arguments, cleanHTML));
+            };
+        }
+    }
+
+    /**
+     * Replacement for the webRequest cleaning of navigations started by the page,
+     * for example location.href, form submits or meta refresh.
+     */
+    function installNavigationCleaning() {
+        const navigation = pageWindow.navigation || window.navigation;
+        if (!navigation || typeof navigation.addEventListener !== 'function') return;
+
+        navigation.addEventListener('navigate', event => {
+            if (!event.cancelable || event.destination.sameDocument || event.formData || event.downloadRequest) return;
+            if (event.navigationType !== 'push' && event.navigationType !== 'replace') return;
+
+            const url = event.destination.url;
+            if (!isHttpURL(url)) return;
+
+            const result = resolveRequest(url);
+            if (result.block || result.url === url) return;
+
+            event.preventDefault();
+            const next = navigation.navigate(result.url, {history: event.navigationType});
+            next.committed.catch(() => {});
+            next.finished.catch(() => {});
+        });
     }
 
     /**
@@ -1533,8 +1704,8 @@
         ['localHostsSkipping', 'Skip local hosts'],
         ['pingBlocking', 'Block hyperlink auditing (ping/beacon)'],
         ['historyListenerEnabled', 'Clean URLs pushed to history'],
-        ['linkCleaning', 'Clean links on hover/click'],
-        ['requestCleaning', 'Clean fetch/XHR requests'],
+        ['linkCleaning', 'Clean links and page navigations'],
+        ['requestCleaning', 'Clean page requests (fetch, XHR, images, scripts, frames)'],
     ];
 
     function registerMenu() {
@@ -1604,6 +1775,7 @@
         if (storage.historyListenerEnabled) installHistoryListener();
         if (storage.pingBlocking) installPingBlocking();
         if (storage.requestCleaning) installRequestCleaning();
+        if (storage.linkCleaning) installNavigationCleaning();
         installLinkCleaner();
         googleLinkFix();
         yandexLinkFix();
